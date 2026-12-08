@@ -201,6 +201,14 @@ class Adversary:
         )
         return result
 
+    def wait_closed(self, conn_id, timeout):
+        """Wait for a connection to close, or `timeout` seconds. The report says
+        whether the adversary closed it itself (``closed_by_adversary``)."""
+        peer = self._peer(conn_id)
+        wait_for(lambda: not peer.is_connected, timeout)
+        with p2p_lock:
+            return {**peer.describe(), "closed_by_adversary": peer.disconnect_requested}
+
     # Called with `self.lock` held.
 
     def _prune_settled(self):
