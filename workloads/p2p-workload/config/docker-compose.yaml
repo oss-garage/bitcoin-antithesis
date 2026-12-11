@@ -35,6 +35,15 @@ services:
       - "-printtoconsole=0"
       # Small enough that the transaction driver fills it in a short run.
       - "-maxmempool=5"
+      # Check addrman's internal consistency on 1 in 100 operations (what the
+      # unit tests use); a failed check aborts node1.
+      - "-checkaddrman=100"
+    environment:
+      # The image's options plus halt_on_error: the first ThreadSanitizer report
+      # ends node1 with exit code 66, which Antithesis flags as an unexpected
+      # container exit. Without it TSan only prints to stderr and node1 keeps
+      # running. As in upstream's functional tests (test/with_sanitizer_env.py.in).
+      - "TSAN_OPTIONS=suppressions=/tsan.supp external_symbolizer_path=/usr/bin/llvm-symbolizer halt_on_error=1 second_deadlock_stack=1"
     volumes:
       - ./volumes/node1:/data
 
