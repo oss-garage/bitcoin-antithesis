@@ -13,9 +13,21 @@ import sys
 import threading
 import time
 
-from test_framework.messages import NODE_P2P_V2, msg_addr, msg_addrv2, msg_ping
+from test_framework.messages import (
+    CBlock,
+    CBlockHeader,
+    NODE_P2P_V2,
+    from_hex,
+    msg_addr,
+    msg_addrv2,
+    msg_headers,
+    msg_ping,
+    msg_tx,
+    tx_from_hex,
+)
 from test_framework.p2p import P2P_SERVICES, NetworkThread, p2p_lock
 from client import AUTHKEY, PORT, AdversaryManager
+import peer as peer_module
 from peer import Peer
 from proxy import Proxy, ProxyPeer
 
@@ -200,6 +212,65 @@ class Adversary:
             result["pong_received"],
         )
         return result
+
+    def add_blocks(self, blocks):
+        """Keep blocks (hex, with their heights) so that every connection serves
+        them. `blocks` is a list of ``(hex, height)``."""
+        with p2p_lock:
+            for block_hex, height in blocks:
+                block = from_hex(CBlock(), block_hex)
+                peer_module.BLOCKS[block.hash_int] = (block, height)
+
+    def best_block(self):
+        """The hash (hex) and height of the highest block the adversary has
+        built, or None. On regtest every block has the same work, so the highest
+        is a most-work one."""
+        with p2p_lock:
+            if not peer_module.BLOCKS:
+                return None
+            block, height = max(peer_module.BLOCKS.values(), key=lambda entry: entry[1])
+            return {"hash": block.hash_hex, "height": height}
+
+    def branch(self, tip_hash, max_length=2000):
+        """Hashes (hex) of the adversary's blocks ending at `tip_hash`, oldest
+        first: walks back while the parent is one of the adversary's blocks."""
+        hashes = []
+        with p2p_lock:
+            entry = peer_module.BLOCKS.get(int(tip_hash, 16))
+            while entry is not None and len(hashes) < max_length:
+                hashes.append(entry[0].hash_hex)
+                entry = peer_module.BLOCKS.get(entry[0].hashPrevBlock)
+        return hashes[::-1]
+
+    def announce_blocks(self, conn_id, hashes):
+        """Send the headers of the adversary's blocks `hashes` (hex, oldest
+        first, connecting to a block node1 knows) in one headers message;
+        node1 then asks for the blocks it wants. Returns whether it was sent."""
+        peer = self._peer(conn_id)
+        with p2p_lock:
+            headers = [CBlockHeader(peer_module.BLOCKS[int(h, 16)][0]) for h in hashes]
+            if not (peer.is_connected and peer.handshake_complete):
+                return False
+            try:
+                peer.send_without_ping(msg_headers(headers))
+            except IOError:
+                return False
+        return True
+
+    def send_transactions(self, conn_id, txs_hex):
+        """Send each transaction (hex) in a tx message; returns how many were sent."""
+        peer = self._peer(conn_id)
+        sent = 0
+        for tx_hex in txs_hex:
+            with p2p_lock:
+                if not (peer.is_connected and peer.handshake_complete):
+                    break
+                try:
+                    peer.send_without_ping(msg_tx(tx_from_hex(tx_hex)))
+                    sent += 1
+                except IOError:
+                    break
+        return sent
 
     def wait_closed(self, conn_id, timeout):
         """Wait for a connection to close, or `timeout` seconds. The report says

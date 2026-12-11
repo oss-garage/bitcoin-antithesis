@@ -2,7 +2,12 @@
 
 import time
 
+from test_framework.messages import MSG_BLOCK, MSG_TYPE_MASK, msg_block
 from test_framework.p2p import NetworkThread, P2PInterface
+
+# Every block the adversary has built, by hash (int), as (CBlock, height).
+# Guarded by ``p2p_lock``. Any connection serves them when node1 asks.
+BLOCKS = {}
 
 
 class Peer(P2PInterface):
@@ -52,6 +57,11 @@ class Peer(P2PInterface):
 
     def on_pong(self, message):
         self.pongs[message.nonce] = time.time()
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if inv.type & MSG_TYPE_MASK == MSG_BLOCK and inv.hash in BLOCKS:
+                self.send_without_ping(msg_block(BLOCKS[inv.hash][0]))
 
     @property
     def handshake_complete(self):

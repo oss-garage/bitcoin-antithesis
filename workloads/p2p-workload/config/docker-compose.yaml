@@ -33,6 +33,8 @@ services:
       - "-debugexclude=libevent"
       - "-debugexclude=leveldb"
       - "-printtoconsole=0"
+      # Small enough that the transaction driver fills it in a short run.
+      - "-maxmempool=5"
     volumes:
       - ./volumes/node1:/data
 
