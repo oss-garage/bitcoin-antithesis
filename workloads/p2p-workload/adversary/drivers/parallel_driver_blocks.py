@@ -30,6 +30,10 @@ HANDSHAKE_TIMEOUT = 30.0
 # watching. Faults can stop it; the eventually driver judges the outcome.
 SWITCH_TIMEOUT = 20.0
 POLL_INTERVAL = 0.5
+# Each block is at least a second newer than its parent, so bursts of branches
+# can run ahead of the clock, and node1 rejects headers more than two hours
+# ahead (time-too-new). Skip a fork point this far ahead of now.
+MAX_FORK_POINT_AHEAD = 60 * 60
 
 
 def pick_fork_point(rpc):
@@ -62,6 +66,10 @@ def main():
         base, base_height, base_time = pick_fork_point(rpc)
     except Exception as e:  # adversary or node1 restarting, partitioned, ...
         print(f"blocks: not ready: {e}")
+        return
+
+    if base_time > time.time() + MAX_FORK_POINT_AHEAD:
+        print(f"blocks: fork point {base} is more than an hour ahead of the clock, skipping")
         return
 
     depth = old_height - base_height

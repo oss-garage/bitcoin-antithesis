@@ -57,7 +57,8 @@ services:
         # A numeric proxy address lets node1 start before the adversary.
         ipv4_address: 10.77.0.3
 
-  # Waits for node1 and the adversary, signals setup_complete and exits.
+  # Waits for node1 and the adversary, mines the setup chain (coins for the
+  # transaction driver), signals setup_complete and exits.
   health-checker:
     container_name: health-checker
     hostname: health-checker

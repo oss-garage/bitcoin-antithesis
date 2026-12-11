@@ -24,7 +24,7 @@ def wait_for_node():
             # in a state that is not worth reasoning about.
             info = chain.node_rpc().getblockchaininfo()
             print(f"node1: ready (chain: {info['chain']}, blocks: {info['blocks']})")
-            return info
+            return
         except Exception as e:  # connection refused, RPC in warmup, ...
             print(f"node1: not ready ({e})")
             time.sleep(POLL_INTERVAL)

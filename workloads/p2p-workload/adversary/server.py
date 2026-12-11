@@ -4,7 +4,8 @@ Drivers call `Adversary`'s methods through a multiprocessing manager (see
 `client.py`), so connections outlive the drivers that open them. The server
 makes no random choices of its own; the drivers draw them from
 ``antithesis.random``. Every connection is a functional test framework peer: it
-answers pings, requests announced inventory and otherwise stays quiet.
+answers pings, requests announced inventory and serves the blocks the drivers
+hand the adversary.
 """
 
 import logging
@@ -27,8 +28,7 @@ from test_framework.messages import (
 )
 from test_framework.p2p import P2P_SERVICES, NetworkThread, p2p_lock
 from client import AUTHKEY, PORT, AdversaryManager
-import peer as peer_module
-from peer import Peer
+from peer import BLOCKS, Peer
 from proxy import Proxy, ProxyPeer
 
 logger = logging.getLogger("adversary")
@@ -219,16 +219,16 @@ class Adversary:
         with p2p_lock:
             for block_hex, height in blocks:
                 block = from_hex(CBlock(), block_hex)
-                peer_module.BLOCKS[block.hash_int] = (block, height)
+                BLOCKS[block.hash_int] = (block, height)
 
     def best_block(self):
         """The hash (hex) and height of the highest block the adversary has
         built, or None. On regtest every block has the same work, so the highest
         is a most-work one."""
         with p2p_lock:
-            if not peer_module.BLOCKS:
+            if not BLOCKS:
                 return None
-            block, height = max(peer_module.BLOCKS.values(), key=lambda entry: entry[1])
+            block, height = max(BLOCKS.values(), key=lambda entry: entry[1])
             return {"hash": block.hash_hex, "height": height}
 
     def branch(self, tip_hash, max_length=2000):
@@ -236,10 +236,10 @@ class Adversary:
         first: walks back while the parent is one of the adversary's blocks."""
         hashes = []
         with p2p_lock:
-            entry = peer_module.BLOCKS.get(int(tip_hash, 16))
+            entry = BLOCKS.get(int(tip_hash, 16))
             while entry is not None and len(hashes) < max_length:
                 hashes.append(entry[0].hash_hex)
-                entry = peer_module.BLOCKS.get(entry[0].hashPrevBlock)
+                entry = BLOCKS.get(entry[0].hashPrevBlock)
         return hashes[::-1]
 
     def announce_blocks(self, conn_id, hashes):
@@ -248,7 +248,7 @@ class Adversary:
         node1 then asks for the blocks it wants. Returns whether it was sent."""
         peer = self._peer(conn_id)
         with p2p_lock:
-            headers = [CBlockHeader(peer_module.BLOCKS[int(h, 16)][0]) for h in hashes]
+            headers = [CBlockHeader(BLOCKS[int(h, 16)][0]) for h in hashes]
             if not (peer.is_connected and peer.handshake_complete):
                 return False
             try:
