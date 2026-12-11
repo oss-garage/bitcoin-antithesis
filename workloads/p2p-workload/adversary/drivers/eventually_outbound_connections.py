@@ -6,6 +6,9 @@ node1 picks them from addrman, and only knows the addresses the address driver
 announced, so this is only a failure if ``getaddrmaninfo`` shows enough new
 addresses to try. Every destination goes through the proxy to the adversary,
 which completes the handshake, so none of them fail.
+
+node1 not answering RPC at all within the budget is a failure too: otherwise a
+node1 that never comes back would pass this check.
 """
 
 import time
@@ -24,11 +27,14 @@ MIN_NEW_ADDRESSES = 2 * (FULL_RELAY + BLOCK_RELAY)
 POLL_INTERVAL = 1.0
 
 
-def query(method):
-    """One RPC to node1, or None if it didn't answer."""
+def query(method, errors=None):
+    """One RPC to node1, or None if it didn't answer. The error goes in
+    ``errors["last"]``, if given."""
     try:
         return getattr(AuthServiceProxy(client.NODE_RPC_URL), method)()
-    except Exception as e:  # node1 restarting, RPC in warmup, ...
+    except Exception as e:  # node1 restarting, RPC in warmup (-28), ...
+        if errors is not None:
+            errors["last"] = repr(e)
         return None
 
 
@@ -36,10 +42,18 @@ def main():
     start = time.monotonic()
     deadline = start + client.EVENTUALLY_BUDGET_SECS
 
-    while (addrman := query("getaddrmaninfo")) is None:
+    errors = {"last": None}
+    while (addrman := query("getaddrmaninfo", errors)) is None:
         if time.monotonic() > deadline:
-            return
+            break
         time.sleep(POLL_INTERVAL)
+    always(
+        addrman is not None,
+        "node1 answers RPC within five minutes once faults stop",
+        {"last_error": errors["last"], "seconds": round(time.monotonic() - start, 1)},
+    )
+    if addrman is None:
+        return
 
     new = addrman["all_networks"]["new"]
     sometimes(
