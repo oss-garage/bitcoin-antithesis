@@ -1,22 +1,34 @@
-"""Redirect Core's SOCKS5 requests to local P2P peers and assert on progress."""
+"""Redirect Core's SOCKS5 requests to local P2P peers and assert on progress
+and on the SOCKS5 credentials node1 sends."""
 
+import ast
 import asyncio
 from collections import OrderedDict
 import logging
+import re
 import threading
-from types import SimpleNamespace
+import time
 
-from antithesis.assertions import sometimes
+from antithesis.assertions import always, sometimes
 
 from peer import Peer
 from test_framework.messages import NODE_P2P_V2
 from test_framework.p2p import NetworkThread, P2P_SERVICES
-from test_framework.socks5 import Socks5Configuration, Socks5Server
+from test_framework.socks5 import Socks5Command, Socks5Configuration, Socks5Connection, Socks5Server
 
 logger = logging.getLogger("adversary.proxy")
 
 # Bounds the announcement history kept for attribution.
 MAX_ANNOUNCED_ADDRESSES = 65536
+# Bounds the credentials remembered per node1 process, and the processes.
+MAX_CREDENTIALS = 65536
+MAX_PREFIXES = 8
+
+# With -proxyrandomize (the default) node1 sends username = password =
+# "<16 hex digits>-<counter>": the prefix is random per process and the counter
+# counts that process's SOCKS5 connections (TorStreamIsolationCredentialsGenerator,
+# src/netbase.cpp).
+CREDENTIALS_FORMAT = re.compile(r"([0-9a-f]{16}-)(0|[1-9][0-9]*)")
 
 
 class ProxyPeer(Peer):
@@ -27,6 +39,7 @@ class ProxyPeer(Peer):
         self.listener = None
         self.listen_timeout = None
         self.transport_prefix = b""
+        self.proxy_credentials = None
 
     def data_received(self, data):
         if self.transport == "auto":
@@ -73,7 +86,8 @@ class ProxyPeer(Peer):
 
     def describe(self):
         return {**super().describe(), "proxy_destination": self.proxy_destination,
-                "announced_via": sorted(self.announced_via)}
+                "announced_via": sorted(self.announced_via),
+                "proxy_credentials": self.proxy_credentials}
 
     def assert_progress(self):
         # Called on every state change, so it doesn't depend on the announcing
@@ -98,21 +112,143 @@ class ProxyPeer(Peer):
         )
 
 
+def _decode(field):
+    """The framework hands over the username and password as the repr of a
+    bytearray ("bytearray(b'...')"); None if the client didn't authenticate."""
+    if field is None:
+        return None
+    try:
+        return ast.literal_eval(field[len("bytearray("):-1]).decode("latin-1")
+    except (ValueError, SyntaxError):
+        # Not in that form: keep it as is, so the format check reports it.
+        return field
+
+
+class Negotiation(Socks5Connection):
+    """One SOCKS5 connection from node1, timed from accept until node1 has sent
+    its credentials and connect request (or the connection ended)."""
+
+    def handle(self):
+        self.started_at = time.time()
+        self.credentials_at = None
+        self.overlapped = False
+        self.serv.negotiation_started(self)
+        try:
+            super().handle()
+        finally:
+            self.serv.negotiation_ended(self)
+
+
 class Proxy(Socks5Server):
     def __init__(self, register_peer, port):
         self.register_peer = register_peer
         self.lock = threading.Lock()
         self.announcements = OrderedDict()
+        # The SOCKS5 connections still negotiating, and the current one per
+        # handler thread (the framework reports its credentials on that thread).
+        self.negotiating = set()
+        self.local = threading.local()
+        # Per credential prefix (one per node1 process): counter -> the request
+        # that used it.
+        self.credentials = OrderedDict()
         conf = Socks5Configuration()
         conf.addr = ("0.0.0.0", port)
         conf.unauth = True
         conf.auth = True  # Core's default -proxyrandomize supplies credentials.
         conf.destinations_factory = self._destination
         super().__init__(conf)
-        # Nobody reads the framework's queue of SOCKS5 commands and errors
-        # (it logs them too); don't let it grow forever.
-        self.queue = SimpleNamespace(put=lambda item: None)
+        # The framework reports each SOCKS5 command (with its credentials) and
+        # each error on this queue. Check the commands; drop the errors, which
+        # it logs too.
+        self.queue = self
         self.start()
+
+    def run(self):
+        # The framework's accept loop, with `Negotiation` handlers.
+        while self.is_running():
+            sockconn, _ = self.s.accept()
+            if self.is_running():
+                conn = Negotiation(self, sockconn)
+                thread = threading.Thread(None, conn.handle, daemon=True)
+                with self._handlers_lock:
+                    conn.handler_index = len(self._handlers)
+                    self._handlers.append((thread, conn))
+                thread.start()
+
+    def negotiation_started(self, negotiation):
+        self.local.negotiation = negotiation
+        with self.lock:
+            if self.negotiating:
+                negotiation.overlapped = True
+                for other in self.negotiating:
+                    other.overlapped = True
+            self.negotiating.add(negotiation)
+
+    def negotiation_ended(self, negotiation):
+        with self.lock:
+            self.negotiating.discard(negotiation)
+
+    def put(self, item):
+        """The framework's report of a SOCKS5 command or error, on the handler
+        thread, after node1 sent its credentials and connect request and before
+        `_destination` runs."""
+        if isinstance(item, Socks5Command):
+            negotiation = self.local.negotiation
+            negotiation.credentials_at = time.time()
+            self.negotiation_ended(negotiation)
+            self.check_credentials(negotiation, item)
+
+    def check_credentials(self, negotiation, command):
+        username, password = _decode(command.username), _decode(command.password)
+        request = {
+            "username": username,
+            "password": password,
+            "destination": f"{command.addr.decode('latin-1')}:{command.port}",
+            "started_at": negotiation.started_at,
+            "credentials_at": negotiation.credentials_at,
+            "overlapped": negotiation.overlapped,
+        }
+        self.local.credentials = username
+        match = CREDENTIALS_FORMAT.fullmatch(username or "")
+        always(
+            username == password and match is not None,
+            "node1's SOCKS5 username equals its password and has the stream-isolation format",
+            request,
+        )
+        sometimes(
+            negotiation.overlapped,
+            "node1 negotiates two SOCKS5 connections at the same time",
+            request,
+        )
+        if match is None:
+            return
+        prefix, counter = match.group(1), int(match.group(2))
+        with self.lock:
+            new_process = prefix not in self.credentials
+            if new_process:
+                self.credentials[prefix] = OrderedDict()
+                while len(self.credentials) > MAX_PREFIXES:
+                    self.credentials.popitem(last=False)
+            self.credentials.move_to_end(prefix)
+            used = self.credentials[prefix]
+            earlier = used.get(counter)
+            if earlier is None:
+                used[counter] = request
+                while len(used) > MAX_CREDENTIALS:
+                    used.popitem(last=False)
+            seen_processes = len(self.credentials)
+        # Every node1 connection must get its own credentials, so that Tor puts
+        # it on its own circuit (stream isolation).
+        always(
+            earlier is None,
+            "node1 never reuses SOCKS5 credentials within one process",
+            {"request": request, "earlier_request": earlier},
+        )
+        sometimes(
+            new_process and seen_processes > 1,
+            "node1 uses a new SOCKS5 credential prefix after a restart",
+            request,
+        )
 
     def announce(self, peer, message, encoding):
         # Hold the lock across the send so that a fast SOCKS5 request can't
@@ -153,6 +289,7 @@ class Proxy(Socks5Server):
     def _destination(self, address, port, _client):
         with self.lock:
             peer = ProxyPeer(address, port, self.announcements.get((address, port), ()))
+        peer.proxy_credentials = getattr(self.local, "credentials", None)
         self.register_peer(peer)
         peer.assert_progress()
         future = asyncio.run_coroutine_threadsafe(self._listen(peer), NetworkThread.network_event_loop)
