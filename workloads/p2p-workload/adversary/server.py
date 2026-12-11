@@ -36,8 +36,10 @@ logger = logging.getLogger("adversary")
 NODE_HOST = "node1"
 NODE_PORT = 18444
 PROXY_PORT = 9050
-# When a new connection doesn't fit, the oldest one is closed to make room.
-MAX_CONNECTIONS = 16
+# When a new connection doesn't fit, one is closed to make room (`_make_room`).
+# node1 holds up to 11 automatic outbound connections plus feelers and manual
+# ones; the rest is room for the connections the drivers open.
+MAX_CONNECTIONS = 32
 
 CONNECT_TIMEOUT = 10
 
@@ -289,13 +291,18 @@ class Adversary:
             del self.peers[conn_id]
 
     def _make_room(self):
-        """Close the oldest connections until one more fits."""
+        """Close connections until one more fits: the oldest one the adversary
+        opened, or, if node1 opened them all, the oldest one node1 opened.
+
+        node1 redials an outbound connection the adversary closes, and that
+        redial needs room in turn; closing node1's connections first would
+        keep its outbound slots churning and never full."""
         while len(self.peers) >= MAX_CONNECTIONS:
-            oldest = min(self.peers.values(), key=lambda peer: peer.created_at)
+            candidates = [p for p in self.peers.values() if not isinstance(p, ProxyPeer)]
+            oldest = min(candidates or self.peers.values(), key=lambda peer: peer.created_at)
             oldest.peer_disconnect()
             del self.peers[oldest.conn_id]
             logger.info("connection %d: closed to make room", oldest.conn_id)
-
 
 def main():
     logging.basicConfig(
