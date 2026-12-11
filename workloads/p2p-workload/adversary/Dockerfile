@@ -28,12 +28,13 @@ COPY drivers /adversary/drivers
 ENV PYTHONPATH=/adversary \
     PYTHONUNBUFFERED=1
 
-# Catalog the driver and proxy assertions, so that ones a run never reaches
-# still show up.
+# Install the drivers as test commands (copies, not symlinks, which snouty
+# validate can't follow), and catalog the driver and proxy assertions, so that
+# ones a run never reaches still show up.
 RUN chmod +x /adversary/drivers/*.py \
     && mkdir -p /opt/antithesis/test/v1/main /opt/antithesis/catalog \
     && for driver in /adversary/drivers/*.py; do \
-        ln -s "$driver" "/opt/antithesis/test/v1/main/$(basename "$driver" .py)"; done \
+        cp "$driver" "/opt/antithesis/test/v1/main/$(basename "$driver" .py)"; done \
     && ln -s /adversary/drivers /opt/antithesis/catalog/p2p-workload \
     && ln -s /adversary/proxy.py /opt/antithesis/catalog/p2p-proxy.py
 
