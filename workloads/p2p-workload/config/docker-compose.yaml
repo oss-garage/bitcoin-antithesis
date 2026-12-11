@@ -1,0 +1,76 @@
+services:
+  # The node under test. The only peer it ever sees is the adversary.
+  node1:
+    container_name: node1
+    hostname: node1
+    image: bitcoin-node1:antithesis
+    build:
+      context: ../../../images/bitcoin
+      dockerfile: Dockerfile
+      network: host
+      args:
+        - BITCOIN_BRANCH=${NODE1_BRANCH:-master}
+        - BITCOIN_REPO=${NODE1_REPO:-https://github.com/bitcoin/bitcoin.git}
+        - SANITIZERS=${NODE1_SANITIZERS:-thread}
+    command:
+      - "-regtest"
+      - "-datadir=/data"
+      - "-rpcallowip=0.0.0.0/0"
+      - "-rpcbind=0.0.0.0"
+      - "-rpcuser=user"
+      - "-rpcpassword=password"
+      - "-server=1"
+      - "-listen=1"
+      - "-listenonion=0"
+      # Leave addrman outbound selection enabled. Every destination it chooses
+      # is routed back to the adversary by the test framework's SOCKS5 server.
+      - "-proxy=10.77.0.3:9050"
+      - "-dnsseed=0"
+      - "-fixedseeds=0"
+      - "-discover=0"
+      - "-loglevelalways=1"
+      - "-debug"
+      - "-debugexclude=libevent"
+      - "-debugexclude=leveldb"
+      - "-printtoconsole=0"
+      # Small enough that the transaction driver fills it in a short run.
+      - "-maxmempool=5"
+    volumes:
+      - ./volumes/node1:/data
+
+  # Owns the P2P connections to node1 and does what the drivers tell it to.
+  # The drivers run in this container (/opt/antithesis/test/v1/main).
+  adversary:
+    container_name: adversary
+    hostname: adversary
+    image: p2p-workload-adversary:antithesis
+    build:
+      context: ../adversary
+      network: host
+      args:
+        - BITCOIN_BRANCH=${NODE1_BRANCH:-master}
+        - BITCOIN_REPO=${NODE1_REPO:-https://github.com/bitcoin/bitcoin.git}
+    depends_on:
+      - node1
+    networks:
+      default:
+        # A numeric proxy address lets node1 start before the adversary.
+        ipv4_address: 10.77.0.3
+
+  # Waits for node1 and the adversary, mines the setup chain (coins for the
+  # transaction driver), signals setup_complete and exits.
+  health-checker:
+    container_name: health-checker
+    hostname: health-checker
+    # The adversary's image, built by that service.
+    image: p2p-workload-adversary:antithesis
+    entrypoint: ["python3", "/adversary/health_checker.py"]
+    depends_on:
+      - node1
+      - adversary
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.77.0.0/24
